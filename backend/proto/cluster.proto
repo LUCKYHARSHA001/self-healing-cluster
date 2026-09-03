@@ -1,0 +1,20 @@
+syntax="proto3";
+
+package cluster;
+
+option go_package="self-healing-cluster/backend/proto";
+
+service RaftService{
+    //used when a leader dies or drops offline.
+    // If a follower stops receiving heartbeats within its timeout window, it panics, increments its election term, turns into a candidate, and fires this RPC out to every other node in the cluster to campaign for votes.
+    rpc RequestVote (VoteRequest) returns (VoteResponse);
+
+    //used constantly during normal operations. 
+    //The elected leader fires this RPC continuously (e.g., every 50 to 100 milliseconds) just as an empty heartbeat to say, "I'm still alive, don't start an election."
+    rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+
+    //used during your custom self-healing trigger.
+    //Raft waits for a leader to outright crash before picking a new one.
+    rpc TransferLeadership (TransferRequest) returns (TransferResponse);
+
+}

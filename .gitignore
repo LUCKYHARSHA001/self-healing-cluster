@@ -17,3 +17,6 @@ __pycache__/
 
 # Docker / Environment
 .env
+
+.vscode/
+
