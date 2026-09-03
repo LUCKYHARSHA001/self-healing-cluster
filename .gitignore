@@ -1,0 +1,19 @@
+# Go
+/backend/bin/
+*.exe
+*.test
+*.prof
+go.work
+
+# Python / Benchmarks
+__pycache__/
+*.pyc
+/benchmarks/data/*.csv
+
+# Node / Dashboard
+/dashboard/node_modules/
+/dashboard/dist/
+.DS_Store
+
+# Docker / Environment
+.env
