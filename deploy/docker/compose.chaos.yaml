@@ -1,0 +1,8 @@
+# Explicit opt-in: NET_ADMIN is required for tc netem experiments.
+services:
+  n1:
+    cap_add: [NET_ADMIN]
+  n2:
+    cap_add: [NET_ADMIN]
+  n3:
+    cap_add: [NET_ADMIN]

@@ -20,3 +20,10 @@ __pycache__/
 
 .vscode/
 
+# Runtime state and local validation output
+/backend/data/
+/backend/*.log
+/deploy/local-data/
+/deploy/local-pids.json
+/benchmarks/data/
+

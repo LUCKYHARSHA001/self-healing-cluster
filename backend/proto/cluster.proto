@@ -48,12 +48,15 @@ message AppendEntriesRequest {
 message AppendEntriesResponse {
   uint64 term = 1;
   bool success = 2;
+  bool healthy = 3;
 }
 
 message TransferRequest {
   uint64 term = 1;
   string current_leader_id = 2;
   string target_follower_id = 3;
+  uint64 last_log_index = 4;
+  uint64 last_log_term = 5;
 }
 
 message TransferResponse {
