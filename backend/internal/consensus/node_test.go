@@ -29,6 +29,7 @@ func testNode(t *testing.T) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(n.Stop)
 	return n
 }
 func TestVotePersistenceAndLogFreshness(t *testing.T) {
@@ -38,19 +39,21 @@ func TestVotePersistenceAndLogFreshness(t *testing.T) {
 	if err != nil || !r.VoteGranted {
 		t.Fatalf("%v %v", r, err)
 	}
+	n.Stop()
 	restarted, err := New(n.cfg, offline{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(restarted.Stop)
 	r, err = restarted.RequestVote(ctx, &pb.VoteRequest{Term: 1, CandidateId: "c"})
 	if err != nil || r.VoteGranted {
 		t.Fatalf("double vote: %v %v", r, err)
 	}
-	_, err = n.AppendEntries(ctx, &pb.AppendEntriesRequest{Term: 2, LeaderId: "b", Entries: []*pb.LogEntry{{Index: 1, Term: 2}}})
+	_, err = restarted.AppendEntries(ctx, &pb.AppendEntriesRequest{Term: 2, LeaderId: "b", Entries: []*pb.LogEntry{{Index: 1, Term: 2}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err = n.RequestVote(ctx, &pb.VoteRequest{Term: 3, CandidateId: "c"})
+	r, err = restarted.RequestVote(ctx, &pb.VoteRequest{Term: 3, CandidateId: "c"})
 	if err != nil || r.VoteGranted || r.Term != 3 {
 		t.Fatalf("stale candidate: %v %v", r, err)
 	}
@@ -71,6 +74,7 @@ func TestAppendConflictCommitAndRestart(t *testing.T) {
 	if err == nil {
 		t.Fatal("overwrote committed entry")
 	}
+	n.Stop()
 	restored, err := New(n.cfg, offline{})
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +82,7 @@ func TestAppendConflictCommitAndRestart(t *testing.T) {
 	if restored.kv["x"] != "one" || restored.applied != 2 {
 		t.Fatalf("bad replay: %+v", restored.Status())
 	}
+	t.Cleanup(restored.Stop)
 }
 func TestHeartbeatDoesNotCommitUnverifiedSuffix(t *testing.T) {
 	n := testNode(t)
@@ -111,6 +116,7 @@ func TestStorageFailureFailsClosed(t *testing.T) {
 }
 func TestCorruptStateRejected(t *testing.T) {
 	n := testNode(t)
+	n.Stop()
 	if err := os.WriteFile(n.path, []byte("broken"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +158,7 @@ func TestSingleNodeAndNoQuorum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(n.Stop)
 	n.deadline = time.Time{}
 	n.campaign()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

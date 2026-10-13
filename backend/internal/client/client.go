@@ -41,11 +41,35 @@ func (c *Client) Status(ctx context.Context, url string) (Status, error) {
 	return s, err
 }
 func (c *Client) Leader(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Buffer every result so canceled/late probes never block after we return.
+	results := make(chan string, len(c.URLs))
 	for _, url := range c.URLs {
-		s, err := c.Status(ctx, url)
-		if err == nil && s.Node.Role == "leader" {
-			return strings.TrimRight(url, "/"), nil
+		go func(url string) {
+			s, err := c.Status(ctx, url)
+			if err == nil && s.Node.Role == "leader" && s.Node.StorageError == "" {
+				results <- strings.TrimRight(url, "/")
+			} else {
+				results <- ""
+			}
+		}(strings.TrimSpace(url))
+	}
+	for range c.URLs {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case url := <-results:
+			if url != "" {
+				return url, nil
+			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	return "", fmt.Errorf("no reachable leader")
 }

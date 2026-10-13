@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 
 var ErrNotLeader = errors.New("not leader or leadership changed; outcome may be unknown")
 var ErrTransfer = errors.New("leadership transfer in progress")
+var ErrStopped = errors.New("node stopped")
 
 type Transport interface {
 	RequestVote(context.Context, string, *pb.VoteRequest) (*pb.VoteResponse, error)
@@ -49,9 +51,14 @@ type Node struct {
 	done                  chan struct{}
 	workers               sync.WaitGroup
 	start                 sync.Once
+	stop                  sync.Once
+	stopped               bool
+	ownership             *os.File
 }
 
 func New(cfg models.Config, transport Transport) (*Node, error) {
+	// Configuration belongs to the node after construction, not its caller.
+	cfg.Peers = maps.Clone(cfg.Peers)
 	cfg.Defaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -62,6 +69,16 @@ func New(cfg models.Config, transport Transport) (*Node, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, err
 	}
+	ownership, err := lockDirectory(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			_ = ownership.Close()
+		}
+	}()
 	path := filepath.Join(cfg.DataDir, "state.json")
 	s, err := load(path)
 	if err != nil {
@@ -75,7 +92,7 @@ func New(cfg models.Config, transport Transport) (*Node, error) {
 	n := &Node{cfg: cfg, transport: transport, disk: s, path: path, role: "follower", healthy: true,
 		kv: make(map[string]string), next: make(map[string]uint64), match: make(map[string]uint64),
 		peers: make(map[string]models.PeerStatus), busy: make(map[string]bool), pending: make(map[uint64]chan models.Result),
-		ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		ctx: ctx, cancel: cancel, done: make(chan struct{}), ownership: ownership}
 	// Validate commands before replaying any persisted state.
 	for _, e := range s.Log {
 		if err := validateEntry(e); err != nil {
@@ -85,11 +102,39 @@ func New(cfg models.Config, transport Transport) (*Node, error) {
 	}
 	n.applyLocked()
 	n.resetLocked()
+	keepLock = true
 	return n, nil
 }
 
 func (n *Node) Start() { n.start.Do(func() { go n.run() }) }
-func (n *Node) Stop()  { n.Start(); n.cancel(); <-n.done; n.workers.Wait() }
+
+// Stop is terminal and safe to call concurrently, including before Start.
+// Release ownership only after all possible persistence writers are quiescent.
+func (n *Node) Stop() {
+	n.stop.Do(func() {
+		n.mu.Lock()
+		n.stopped = true
+		n.role, n.leader = "stopped", ""
+		n.transferring, n.forceElection = false, false
+		n.pending = make(map[uint64]chan models.Result)
+		n.cancel()
+		n.mu.Unlock()
+		n.Start()
+		<-n.done
+		n.workers.Wait()
+		_ = n.ownership.Close()
+	})
+}
+
+func (n *Node) availableLocked(ctx context.Context) error {
+	if n.stopped {
+		return ErrStopped
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return n.fault
+}
 func (n *Node) resetLocked() {
 	n.deadline = time.Now().Add(n.cfg.ElectionMin + time.Duration(rand.Int64N(int64(n.cfg.ElectionMax-n.cfg.ElectionMin))))
 }
@@ -108,6 +153,9 @@ func (n *Node) eventLocked(kind, detail string) {
 	}
 }
 func (n *Node) persistLocked() error {
+	if n.stopped {
+		return ErrStopped
+	}
 	if n.fault != nil {
 		return n.fault
 	}
@@ -147,7 +195,7 @@ func (n *Node) run() {
 			return
 		case <-tick.C:
 			n.mu.Lock()
-			if n.fault != nil {
+			if n.fault != nil || n.stopped {
 				n.mu.Unlock()
 				continue
 			}
@@ -179,7 +227,7 @@ func (n *Node) run() {
 
 func (n *Node) campaign() {
 	n.mu.Lock()
-	if n.fault != nil || n.role == "leader" || (!n.forceElection && time.Now().Before(n.deadline)) {
+	if n.stopped || n.fault != nil || n.role == "leader" || (!n.forceElection && time.Now().Before(n.deadline)) {
 		n.mu.Unlock()
 		return
 	}
@@ -212,7 +260,7 @@ func (n *Node) campaign() {
 			r, err := n.transport.RequestVote(ctx, id, req)
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			if err != nil || r == nil || n.fault != nil {
+			if err != nil || r == nil || n.fault != nil || n.stopped {
 				return
 			}
 			if r.Term > n.disk.Term {
@@ -248,9 +296,12 @@ func (n *Node) becomeLeaderLocked() {
 	n.advanceLocked()
 }
 
-func (n *Node) RequestVote(_ context.Context, r *pb.VoteRequest) (*pb.VoteResponse, error) {
+func (n *Node) RequestVote(ctx context.Context, r *pb.VoteRequest) (*pb.VoteResponse, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := n.availableLocked(ctx); err != nil {
+		return nil, err
+	}
 	if r == nil || r.CandidateId == n.cfg.ID || n.cfg.Peers[r.CandidateId] == "" {
 		return nil, errors.New("unknown candidate")
 	}
@@ -290,9 +341,12 @@ func validateEntry(e *pb.LogEntry) error {
 	return c.Validate()
 }
 
-func (n *Node) AppendEntries(_ context.Context, r *pb.AppendEntriesRequest) (*pb.AppendEntriesResponse, error) {
+func (n *Node) AppendEntries(ctx context.Context, r *pb.AppendEntriesRequest) (*pb.AppendEntriesResponse, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := n.availableLocked(ctx); err != nil {
+		return nil, err
+	}
 	if r == nil || r.LeaderId == n.cfg.ID || n.cfg.Peers[r.LeaderId] == "" {
 		return nil, errors.New("unknown leader")
 	}
@@ -354,7 +408,7 @@ func (n *Node) AppendEntries(_ context.Context, r *pb.AppendEntriesRequest) (*pb
 func (n *Node) replicate() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.role != "leader" || n.fault != nil {
+	if n.stopped || n.role != "leader" || n.fault != nil {
 		return
 	}
 	for id := range n.cfg.Peers {
@@ -376,7 +430,7 @@ func (n *Node) replicate() {
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			n.busy[id] = false
-			if err != nil || r == nil || n.fault != nil {
+			if err != nil || r == nil || n.fault != nil || n.stopped {
 				return
 			}
 			if r.Term > n.disk.Term {
@@ -451,6 +505,10 @@ func (n *Node) Submit(ctx context.Context, c models.Command) (models.Result, err
 	}
 	b, _ := json.Marshal(c)
 	n.mu.Lock()
+	if err := n.availableLocked(ctx); err != nil {
+		n.mu.Unlock()
+		return models.Result{}, err
+	}
 	if n.fault != nil {
 		err := n.fault
 		n.mu.Unlock()
@@ -492,7 +550,7 @@ func (n *Node) Submit(ctx context.Context, c models.Command) (models.Result, err
 		case <-ctx.Done():
 			return models.Result{}, ctx.Err()
 		case <-n.ctx.Done():
-			return models.Result{}, errors.New("node stopped")
+			return models.Result{}, ErrStopped
 		case <-tick.C:
 			n.mu.Lock()
 			changed := n.role != "leader" || n.disk.Term != term
@@ -509,9 +567,12 @@ func (n *Node) Submit(ctx context.Context, c models.Command) (models.Result, err
 }
 
 // TransferLeadership is a TimeoutNow-like trigger, never an assignment of role.
-func (n *Node) TransferLeadership(_ context.Context, r *pb.TransferRequest) (*pb.TransferResponse, error) {
+func (n *Node) TransferLeadership(ctx context.Context, r *pb.TransferRequest) (*pb.TransferResponse, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := n.availableLocked(ctx); err != nil {
+		return nil, err
+	}
 	out := &pb.TransferResponse{}
 	if n.fault != nil {
 		return nil, n.fault
@@ -533,6 +594,10 @@ func (n *Node) TransferLeadership(_ context.Context, r *pb.TransferRequest) (*pb
 // target catches up. Failure unfreezes writes if this node is still leader.
 func (n *Node) Transfer(ctx context.Context, target string) error {
 	n.mu.Lock()
+	if err := n.availableLocked(ctx); err != nil {
+		n.mu.Unlock()
+		return err
+	}
 	if n.role != "leader" || n.fault != nil {
 		n.mu.Unlock()
 		return ErrNotLeader
@@ -564,9 +629,13 @@ func (n *Node) Transfer(ctx context.Context, target string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-n.ctx.Done():
-			return errors.New("node stopped")
+			return ErrStopped
 		case <-tick.C:
 			n.mu.Lock()
+			if n.stopped {
+				n.mu.Unlock()
+				return ErrStopped
+			}
 			if n.fault != nil {
 				err := n.fault
 				n.mu.Unlock()
@@ -614,6 +683,9 @@ func (n *Node) Transfer(ctx context.Context, target string) error {
 func (n *Node) SetHealthy(healthy bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		return
+	}
 	if n.healthy != healthy {
 		n.eventLocked("health", fmt.Sprint(healthy))
 	}
@@ -629,7 +701,7 @@ func (n *Node) Status() models.Status {
 			peers[id] = n.peers[id]
 		}
 	}
-	s := models.Status{ID: n.cfg.ID, Role: n.role, Term: n.disk.Term, LeaderID: n.leader, CommitIndex: n.disk.Commit, LastApplied: n.applied, LogLength: n.lastLocked(), Healthy: n.healthy && n.fault == nil, Transferring: n.transferring, Peers: peers, Events: append([]models.Event{}, n.events...)}
+	s := models.Status{ID: n.cfg.ID, Role: n.role, Term: n.disk.Term, LeaderID: n.leader, CommitIndex: n.disk.Commit, LastApplied: n.applied, LogLength: n.lastLocked(), Healthy: !n.stopped && n.healthy && n.fault == nil, Transferring: n.transferring, Peers: peers, Events: append([]models.Event{}, n.events...)}
 	if n.fault != nil {
 		s.StorageError = n.fault.Error()
 	}

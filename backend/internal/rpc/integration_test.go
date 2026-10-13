@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc"
 	"net"
 	"net/http/httptest"
+	"path/filepath"
 	"self-healing-cluster/backend/internal/consensus"
 	"self-healing-cluster/backend/internal/models"
 	"self-healing-cluster/backend/internal/telemetry"
@@ -19,11 +20,15 @@ type cluster struct {
 	nodes      []*consensus.Node
 	servers    []*grpc.Server
 	transports []*Transport
+	configs    []models.Config
 	stopped    map[int]bool
 }
 
 func startCluster(t *testing.T, count int) *cluster {
 	t.Helper()
+	// Register TempDir cleanup first: LIFO cleanup must stop every node and
+	// release its directory lock before attempting to delete the files.
+	dataRoot := t.TempDir()
 	peers := map[string]string{}
 	listeners := []net.Listener{}
 	for i := 0; i < count; i++ {
@@ -53,11 +58,13 @@ func startCluster(t *testing.T, count int) *cluster {
 			t.Fatal(err)
 		}
 		c.transports = append(c.transports, tr)
-		n, err := consensus.New(models.Config{ID: id, Peers: peers, DataDir: t.TempDir(), Heartbeat: 30 * time.Millisecond, ElectionMin: 240 * time.Millisecond, ElectionMax: 480 * time.Millisecond, RPCTimeout: 150 * time.Millisecond}, tr)
+		cfg := models.Config{ID: id, Peers: peers, DataDir: filepath.Join(dataRoot, id), Heartbeat: 30 * time.Millisecond, ElectionMin: 240 * time.Millisecond, ElectionMax: 480 * time.Millisecond, RPCTimeout: 150 * time.Millisecond}
+		n, err := consensus.New(cfg, tr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		c.nodes = append(c.nodes, n)
+		c.configs = append(c.configs, cfg)
 		s := grpc.NewServer()
 		c.servers = append(c.servers, s)
 		pb.RegisterRaftServiceServer(s, &Server{Node: n})
@@ -73,6 +80,59 @@ func (c *cluster) stop(i int) {
 	c.stopped[i] = true
 	c.servers[i].Stop()
 	c.nodes[i].Stop()
+}
+
+func (c *cluster) restart(t *testing.T, i int) {
+	t.Helper()
+	if !c.stopped[i] {
+		t.Fatal("restart requires a stopped node")
+	}
+	cfg := c.configs[i]
+	l, err := net.Listen("tcp", cfg.Peers[cfg.ID])
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := consensus.New(cfg, c.transports[i])
+	if err != nil {
+		_ = l.Close()
+		t.Fatal(err)
+	}
+	s := grpc.NewServer()
+	pb.RegisterRaftServiceServer(s, &Server{Node: n})
+	c.nodes[i], c.servers[i], c.stopped[i] = n, s, false
+	go func() { _ = s.Serve(l) }()
+	n.Start()
+}
+
+func TestClusterFullRestartPreservesCommittedData(t *testing.T) {
+	c := startCluster(t, 3)
+	leader := c.leader(t, -1)
+	written := submit(t, c.nodes[leader], models.Command{Op: "set", Key: "restart", Value: "durable"})
+	eventually(t, 3*time.Second, func() bool {
+		for _, n := range c.nodes {
+			if n.Status().CommitIndex < written.Index {
+				return false
+			}
+		}
+		return true
+	})
+	for i := range c.nodes {
+		c.stop(i)
+	}
+	for i := range c.nodes {
+		c.restart(t, i)
+	}
+	leader = c.leader(t, -1)
+	r := submit(t, c.nodes[leader], models.Command{Op: "get", Key: "restart"})
+	if !r.Found || r.Value != "durable" {
+		t.Fatalf("lost data after whole-cluster restart: %+v", r)
+	}
+	// A restarted follower must catch up with entries committed while offline.
+	follower := (leader + 1) % 3
+	c.stop(follower)
+	written = submit(t, c.nodes[leader], models.Command{Op: "set", Key: "offline", Value: "catch-up"})
+	c.restart(t, follower)
+	eventually(t, 5*time.Second, func() bool { return c.nodes[follower].Status().CommitIndex >= written.Index })
 }
 func eventually(t *testing.T, timeout time.Duration, fn func() bool) {
 	t.Helper()

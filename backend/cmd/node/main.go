@@ -81,6 +81,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer n.Stop() // Also release directory ownership on listener/startup errors.
 	listener, err := net.Listen("tcp", *bind)
 	if err != nil {
 		return err

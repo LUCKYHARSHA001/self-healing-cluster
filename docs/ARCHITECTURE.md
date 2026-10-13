@@ -26,7 +26,9 @@ The key/value machine applies committed entries sequentially. `get` is also logg
 
 A full JSON image contains node identity, static membership, current term, voted-for, entries, and commit index. Writes use a new temporary file, file sync, close, and replacement rename; Unix additionally syncs the containing directory. A persistence error places the node in a fail-closed state, preventing further successful consensus acknowledgments. Restart validates identity/membership, indexes, terms, commit bounds, and command contents, then replays the committed prefix.
 
-This is intentionally simple, not a production WAL. Each persisted change rewrites the complete log; there are no snapshots, checksums, compaction, or directory ownership locks. Use separate local directories per node. Windows rename/power-loss durability is weaker than Unix directory-fsync behavior; process-crash tests are not power-loss tests. OneDrive-backed storage is not recommended for realistic durability/performance experiments.
+Before loading state, a node acquires a nonblocking exclusive OS lock on a persistent `.raft.lock` file. Windows uses `LockFileEx`; Linux/macOS/supported BSD systems use `flock`. Unsupported platforms fail closed. Constructor errors release ownership. `Stop` marks the node terminal under its consensus mutex, cancels work, waits for the run loop and outstanding replication/election workers, then closes the lock handle. Post-stop RPCs/proposals and late network responses cannot write state. The OS also releases ownership after process termination. Never unlink/replace the lock file while a process is running; on Unix, doing so could create a second independently lockable inode.
+
+This is intentionally simple, not a production WAL. Each persisted change rewrites the complete log; there are no snapshots, checksums, or compaction. Use separate local directories per node. Locks are for cooperating local processes, not protection against malicious file replacement or a distributed locking protocol for network/synchronized filesystems. Windows rename/power-loss durability is weaker than Unix directory-fsync behavior; process-crash tests are not power-loss tests. OneDrive-backed storage is not recommended for realistic durability/performance experiments.
 
 ## Preemptive transfer
 
@@ -59,5 +61,7 @@ Telemetry adds hysteresis (three bad/good samples) and cooldown to limit oscilla
 ## Transport, security, and scope
 
 Inter-node transport uses the existing generated gRPC contract with added health and transfer-log metadata. Client/control/monitoring APIs use Go's HTTP server. Transport is plaintext and unauthenticated; membership-ID checks are not cryptographic authentication. Mutating endpoints are not CORS-enabled, but that is not a substitute for authorization. Do not expose this service to untrusted networks.
+
+HTTP client discovery probes all configured endpoints concurrently with a shared cancellation context and buffered results. Finding a reported leader cancels the other probes; failed discovery preserves deadline/cancellation errors. Discovery remains observational and never retries a mutation automatically. Node construction copies the membership map, preventing later caller mutation from changing the voting configuration.
 
 Out of scope: Byzantine faults, joint-consensus membership changes, pre-vote, snapshot installation, request deduplication, TLS/mTLS, production WAL, adaptive failure detectors, and formal model checking. Raft already supports leadership-transfer patterns in established implementations; the project's research question is the value of the **health-trigger policy and its measured tradeoffs**, not a claim to have invented leadership transfer itself.
